@@ -1,3 +1,4 @@
+import html
 import json
 import logging
 import random
@@ -12,15 +13,25 @@ from llama_index.core.schema import MetadataMode, NodeWithScore
 from private_gpt.components.chat.processors.chat_history.memory.utils.splitting import (
     get_user_blocks,
 )
+from private_gpt.components.chunk.models import Website
 from private_gpt.components.engines.citations.parser import CitationTextParser
 from private_gpt.components.engines.citations.types import Citation, Document
+from private_gpt.components.engines.citations.url_safety import canonicalize_web_url
+from private_gpt.components.engines.citations.web_sources import (
+    prepare_citation_documents,
+)
 from private_gpt.components.ingest.metadata_helper import (
     MetadataFlags,
     MetadataHelper,
     MetadataNode,
 )
 from private_gpt.di import get_global_injector
-from private_gpt.events.models import SourceBlock, ThinkingBlock
+from private_gpt.events.models import (
+    SourceBlock,
+    ThinkingBlock,
+    WebSearchResultBlock,
+    WebSearchToolResultBlock,
+)
 from private_gpt.settings.settings import settings
 
 if TYPE_CHECKING:
@@ -183,6 +194,15 @@ def skip_return_nodes(nodes: list[NodeWithScore]) -> list[NodeWithScore]:
     return [n for n in nodes if MetadataFlags.SKIP_RETURN.value not in n.node.metadata]
 
 
+def _escape_citation_attr(value: Any) -> str:
+    """Escape a citation attribute value for the single-quoted tag syntax.
+
+    Titles are free text and may contain apostrophes/ampersands; escaping
+    keeps the tag parseable and the values are unescaped on extraction.
+    """
+    return html.escape(str(value), quote=True)
+
+
 def format_cite(i: int, doc: Document, index: int) -> str:
     """Format citation in the text."""
     data = {
@@ -192,8 +212,24 @@ def format_cite(i: int, doc: Document, index: int) -> str:
         "source_id": doc.id_,
         "correlation_id": doc.metadata.get(MetadataNode.CORRELATION_ID.value),
     }
+
+    # Source presentation metadata. Appended after the identity attributes so
+    # existing tag prefixes (``<citation id='...'``) and old parsers keep
+    # working; consumers that know the new fields get title/URL directly in
+    # the citation event.
+    if doc.type in ("document", "webpage"):
+        data["source_type"] = doc.type
+    if doc.title:
+        data["title"] = doc.title
+    if doc.type == "webpage":
+        clickable_url = doc.url or canonicalize_web_url(doc.id_)
+        if clickable_url:
+            data["url"] = clickable_url
+
     filtered_data = {k: v for k, v in data.items() if v is not None}
-    attributes = "".join(f" {k}='{v}'" for k, v in filtered_data.items())
+    attributes = "".join(
+        f" {k}='{_escape_citation_attr(v)}'" for k, v in filtered_data.items()
+    )
     return f"<citation{attributes}></citation>"
 
 
@@ -217,7 +253,7 @@ def _extract_citations_from_text(
         attributes = match.group(1)
         attr_pattern = re.compile(r"(\w+)='(.*?)'")
         attr_dict = {
-            attr_match.group(1): attr_match.group(2)
+            attr_match.group(1): html.unescape(attr_match.group(2))
             for attr_match in attr_pattern.finditer(attributes)
         }
 
@@ -241,6 +277,7 @@ def _extract_citations_from_text(
         values = {**element_value, **attr_dict}
 
         # Add citation to the list
+        source_type = values.get("source_type")
         cites.append(
             Citation(
                 text=match.string[start_pos:end_pos],
@@ -248,6 +285,13 @@ def _extract_citations_from_text(
                 doc_id=values.get("id"),
                 artifact_id=values.get("artifact_id"),
                 source_id=values.get("source_id"),
+                title=values.get("title")
+                if isinstance(values.get("title"), str)
+                else None,
+                url=values.get("url") if isinstance(values.get("url"), str) else None,
+                source_type=source_type
+                if source_type in ("document", "webpage")
+                else None,
             )
         )
     return cites
@@ -263,8 +307,12 @@ def extract_citations_by_original_text(
     citation_indices: dict[str, int] | None = None,
     is_final: bool = False,
 ) -> tuple[str, list[Citation], dict[str, int]]:
+    # Normalize the mixed source set: validate web URLs, deduplicate pages by
+    # canonical URL and assign stable, non-conflicting short ids. This is
+    # deterministic for a given document set so streaming calls stay stable.
+    prepared_documents = prepare_citation_documents(documents)
     parser = CitationTextParser(
-        documents,
+        prepared_documents,
         format_cite,
         start_token=start_token,
         end_token=end_token,
@@ -319,6 +367,10 @@ async def deduplicate_documents_in_history(
                 for source in content_block.sources
             ]
             if documents:
+                # Use the same normalized identity (stable webpage short ids,
+                # canonical-URL dedup, unsafe-URL removal) as the streaming
+                # citation mapper so history context and answer markers agree.
+                documents = prepare_citation_documents(documents)
                 prompt, _ = prompt_builder_service.create_context_prompt(
                     documents=documents,
                     generate_citations=True,
@@ -343,13 +395,61 @@ async def deduplicate_documents_in_history(
     return chat_history
 
 
+def _websites_from_history_blocks(
+    chat_history: list[ChatMessage] | None,
+) -> list[Website]:
+    """Collect Website sources carried by structured tool/history blocks.
+
+    Three wire shapes are supported:
+
+    * ``additional_kwargs["source"]`` — ``SourceBlock`` lists produced by the
+      Zylon response mode (web search results downgraded to Website sources)
+      and by client resends of folded messages;
+    * ``additional_kwargs["web_search_result"]`` — native
+      ``WebSearchResultBlock`` lists produced by the live server tool path;
+    * ``additional_kwargs["web_search_tool_result"]`` — Anthropic-shaped
+      ``WebSearchToolResultBlock`` lists resent by Anthropic-compatible
+      clients.
+    """
+    websites: list[Website] = []
+    for message in chat_history or []:
+        kwargs = message.additional_kwargs or {}
+
+        source_blocks = kwargs.get("source")
+        if isinstance(source_blocks, list):
+            for block in source_blocks:
+                if not isinstance(block, SourceBlock):
+                    continue
+                for source in block.sources:
+                    if isinstance(source, Website):
+                        websites.append(source)
+
+        search_results = kwargs.get("web_search_result")
+        if isinstance(search_results, list):
+            for block in search_results:
+                if isinstance(block, WebSearchResultBlock):
+                    websites.append(Website.from_web_search_result(block))
+
+        search_tool_results = kwargs.get("web_search_tool_result")
+        if isinstance(search_tool_results, list):
+            for block in search_tool_results:
+                if isinstance(block, WebSearchToolResultBlock) and isinstance(
+                    block.content, list
+                ):
+                    for result in block.content:
+                        if isinstance(result, WebSearchResultBlock):
+                            websites.append(Website.from_web_search_result(result))
+
+    return websites
+
+
 async def extract_sources_from_history(
     chat_history: list[ChatMessage] | None,
 ) -> list[Document]:
     chat_history = chat_history or []
     documents: list[Document] = []
 
-    # Extract from sources from the chat history
+    # Extract sources from the chat history
     source_messages: list[SourceType] = [
         source
         for message in chat_history
@@ -361,15 +461,22 @@ async def extract_sources_from_history(
     ]
     documents.extend([Document.from_source(source) for source in source_messages])
 
-    # Deduplicate documents
+    # Web search result blocks (live tool path and Anthropic-shaped history)
+    # are converted to Website sources and join the citation document set.
+    documents.extend(
+        Document.from_webpage(website)
+        for website in _websites_from_history_blocks(chat_history)
+    )
+
+    # Normalize the mixed set: drop unsafe URLs, deduplicate pages by
+    # canonical URL and assign stable non-conflicting short ids.
+    documents = prepare_citation_documents(documents)
+
+    # Deduplicate documents by stable identity (prepared webpages already
+    # key on their canonical URL; local chunks keep their node id).
     documents = list({doc.id_: doc for doc in documents}.values())
 
-    # TODO: Remove in the future
-    # Since FE doesn't support citations of webpage types,
-    # we need to discard them for now
-    documents = [doc for doc in documents if doc.type != "webpage"]
-
-    # If we are using numerical shorter IDs, we need to generate them
+    # If we are using numerical shorter IDs, we need to generate them.
     if NUMERICAL_SHORTER_ID:
         unique_shorter_ids = {
             doc.metadata.get(MetadataFlags.SHORTER_ID.value) for doc in documents
@@ -377,6 +484,7 @@ async def extract_sources_from_history(
         if len(unique_shorter_ids) != len(documents):
             for i, doc in enumerate(documents):
                 doc.shorter_id = generate_shorter_id(i, doc.id_, SHORTER_ID_LENGTH)
+                doc.update_metadata(MetadataFlags.SHORTER_ID.value, doc.shorter_id)
 
     return documents
 
@@ -443,6 +551,49 @@ async def process_history_citations(
     return chat_history, documents_list, current_citations
 
 
+def _citation_matches_document(citation: Citation, doc: Document) -> bool:
+    """Whether a historical citation tag refers to *doc*.
+
+    Current tags match on the ``id`` attribute (the stable in-text short id).
+    Older or client-supplied tags may only carry the full node id, artifact
+    id or the raw webpage URL, so all identity channels are considered, with
+    URL comparison canonicalized.
+    """
+    citation_identifiers = {
+        value
+        for value in (citation.doc_id, citation.source_id, citation.artifact_id)
+        if value is not None
+    }
+    document_identifiers = {
+        value for value in (doc.id, doc.id_, doc.document_id) if value is not None
+    }
+    if doc.type == "webpage" and doc.url:
+        document_identifiers.add(doc.url)
+
+    if citation_identifiers & document_identifiers:
+        return True
+
+    canonical_document_urls = {
+        canonicalize_web_url(str(identifier)) for identifier in document_identifiers
+    }
+    canonical_document_urls.discard(None)
+    for identifier in citation_identifiers:
+        canonical = canonicalize_web_url(str(identifier))
+        if canonical is not None and canonical in canonical_document_urls:
+            return True
+    return False
+
+
+def _resolve_history_citation_id(
+    citation: Citation, documents: list[Document]
+) -> str | None:
+    """Return the current stable marker id for a known historical citation."""
+    for doc in documents:
+        if _citation_matches_document(citation, doc):
+            return doc.id
+    return None
+
+
 def replace_citations_in_text(
     chat_history: list[ChatMessage],
     documents: list[Document],
@@ -462,17 +613,19 @@ def replace_citations_in_text(
     so we use the UNK token to prevent the model from generating citations
     from older IDs.
     """
+
+    def _replacement_for(citation: Citation) -> str:
+        if NUMERICAL_SHORTER_ID:
+            return unk_token
+        resolved = _resolve_history_citation_id(citation, documents)
+        return resolved if resolved is not None else unk_token
+
     for message in [
         m for m in chat_history if m.content and m.role == MessageRole.ASSISTANT
     ]:
         citations = _extract_citations_from_text(message.content)
         for citation in citations:
-            citation_id = (
-                citation.doc_id
-                if not NUMERICAL_SHORTER_ID
-                and any(doc.id == citation.doc_id for doc in documents)
-                else unk_token
-            )
+            citation_id = _replacement_for(citation)
             new_text = f"{start_token}{citation_id}{end_token}"
             for block in message.blocks:
                 if isinstance(block, TextBlock):
@@ -488,12 +641,7 @@ def replace_citations_in_text(
                     continue
                 citations = _extract_citations_from_text(thinking_block.thinking or "")
                 for citation in citations:
-                    citation_id = (
-                        citation.doc_id
-                        if not NUMERICAL_SHORTER_ID
-                        and any(doc.id == citation.doc_id for doc in documents)
-                        else unk_token
-                    )
+                    citation_id = _replacement_for(citation)
                     new_text = f"{start_token}{citation_id}{end_token}"
                     thinking_block.thinking = thinking_block.thinking.replace(
                         citation.text,

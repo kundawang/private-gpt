@@ -4,7 +4,9 @@ from typing import Any, Literal
 from llama_index.core.schema import MetadataMode, NodeWithScore
 
 from private_gpt.components.chunk.models import Chunk, SourceType, Website
+from private_gpt.components.engines.citations.url_safety import canonicalize_web_url
 from private_gpt.components.ingest.metadata_helper import (
+    MetadataChunk,
     MetadataFlags,
     MetadataKeys,
     MetadataNode,
@@ -21,9 +23,10 @@ class Citation:
 
     Attributes:
     - text: the citation text
-    - start: the start position of the citation in the text
-    - end: the end position of the citation in the text
     - value: the citation information
+    - title: display title of the cited source (webpage title or document name)
+    - url: canonical clickable URL for webpage sources (safe http/https only)
+    - source_type: kind of the cited source ("document" or "webpage")
     """
 
     text: str
@@ -31,6 +34,9 @@ class Citation:
     doc_id: str | None = None
     artifact_id: str | None = None
     source_id: str | None = None
+    title: str | None = None
+    url: str | None = None
+    source_type: str | None = None
 
 
 @dataclass
@@ -85,7 +91,11 @@ class Document:
     @classmethod
     def from_chunk(cls, chunk: Chunk) -> "Document":
         """Create a Document instance from a Chunk."""
-        metadata = chunk.metadata or {}
+        # Merge chunk-level metadata (shorter id, title, abs index, …) with
+        # the parent document metadata (file name, artifact id, …) and the
+        # relevance score; keep the merged mapping so citation events can
+        # render the file name and other provenance.
+        metadata: dict[str, Any] = dict(chunk.metadata or {})
         metadata.update(chunk.document.doc_metadata or {})
         metadata.update(
             {
@@ -99,27 +109,34 @@ class Document:
             shorter_id=metadata.get(MetadataFlags.SHORTER_ID.value),
             document_id=chunk.document.artifact,
             text=chunk.text,
-            _metadata=chunk.metadata if chunk.metadata else None,
+            _metadata=metadata,
         )
 
     @classmethod
     def from_webpage(cls, website: Website) -> "Document":
         """Create a Document instance from a webpage."""
-        metadata = website.metadata or {}
-        metadata.update(website.metadata or {})
+        metadata: dict[str, Any] = dict(website.metadata or {})
 
         if website.title:
-            metadata["title"] = website.title
+            metadata[MetadataChunk.TITLE.value] = website.title
         if website.description:
             metadata["description"] = website.description
 
+        canonical_url = canonicalize_web_url(website.url)
+        # Keep the canonical URL as the stable identity when the URL is safe;
+        # unsafe/invalid URLs keep the raw value so the preparation step can
+        # drop the source instead of turning it into a clickable link.
+        identity_url = canonical_url or website.url
+        if canonical_url:
+            metadata[MetadataKeys.URL.value] = canonical_url
+
         return cls(
-            id_=website.url,
+            id_=identity_url,
             type="webpage",
             shorter_id=metadata.get(MetadataFlags.SHORTER_ID.value),
-            document_id=website.url,
+            document_id=identity_url,
             text=website.content or "",
-            _metadata=website.metadata if website.metadata else None,
+            _metadata=metadata,
         )
 
     @classmethod
@@ -144,6 +161,39 @@ class Document:
             }
         )
         return metadata
+
+    @property
+    def title(self) -> str | None:
+        """Human-readable title for citation events.
+
+        Local documents use the ingested file name (the label users recognize
+        in the source list); webpages use their page title. A generic
+        ``title`` metadata value is the fallback for either kind.
+        """
+        metadata = self._metadata or {}
+        if self.type == "document":
+            filename = metadata.get(MetadataKeys.FILENAME.value)
+            if filename:
+                return str(filename)
+        title = metadata.get(MetadataChunk.TITLE.value)
+        if title:
+            return str(title)
+        filename = metadata.get(MetadataKeys.FILENAME.value)
+        return str(filename) if filename else None
+
+    @property
+    def url(self) -> str | None:
+        """Canonical clickable URL for webpage sources, otherwise ``None``.
+
+        Only safe http(s) URLs are returned; invalid/unsafe values never
+        reach citation events as clickable links.
+        """
+        if self.type != "webpage":
+            return None
+        metadata = self._metadata or {}
+        stored = metadata.get(MetadataKeys.URL.value)
+        candidate = str(stored) if stored else self.id_
+        return canonicalize_web_url(candidate)
 
     def update_metadata(self, key: str, value: Any) -> None:
         """Update the metadata of the document."""

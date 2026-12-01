@@ -17,6 +17,9 @@ class MetadataKeys(enum.StrEnum):
     PROJECT_ID = "project_id"
     ORGANIZATION_ID = "org_id"
 
+    # Web sources
+    URL = "url"
+
     # Models
     LLM_MODEL = "llm_model"
     EMBED_MODEL = "embed_model"

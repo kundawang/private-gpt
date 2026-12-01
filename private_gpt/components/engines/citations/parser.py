@@ -25,9 +25,26 @@ class CitationTextParser:
         identifier_length: int,
         citation_indices: dict[str, int] | None = None,
     ) -> None:
-        self._documents_by_id = {
-            document.id.lower(): document for document in documents
-        }
+        # Primary key is the in-text identifier (the shorter id when present,
+        # otherwise the full document id). Additional aliases keep older
+        # citation formats resolvable: full node ids, artifact ids and the
+        # canonical URL of webpage sources.
+        self._documents_by_id: dict[str, Document] = {}
+        for document in documents:
+            primary = document.id.lower()
+            self._documents_by_id[primary] = document
+            aliases = [document.id_]
+            if (
+                document.document_id is not None
+                and document.document_id != document.id_
+            ):
+                aliases.append(document.document_id)
+            if document.type == "webpage" and document.url:
+                aliases.append(document.url)
+            for alias in aliases:
+                if alias:
+                    self._documents_by_id.setdefault(alias.lower(), document)
+
         self._start_token = start_token
         self._end_token = end_token
         self._formatter = formatter
