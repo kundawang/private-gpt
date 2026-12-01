@@ -10,6 +10,9 @@ from private_gpt.components.database.inspector_interface import (
     DatabaseObjectInspector,
     DatabaseObjectType,
 )
+from private_gpt.components.database.postgres_routines import (
+    discover_postgres_functions,
+)
 
 
 class DatabaseFunctionsInspector(DatabaseObjectInspector):
@@ -22,103 +25,25 @@ class DatabaseFunctionsInspector(DatabaseObjectInspector):
                 return self._get_sqlserver_functions(schema)
             if self.dialect == DatabaseDialect.DB2:
                 return self._get_db2_functions(schema)
-
-            # TODO: Postgres support is not complete
-            # elif self.dialect == DatabaseDialect.POSTGRES:
-            #    return self._get_postgresql_functions(schema)
-            else:
-                return []
+            if self.dialect == DatabaseDialect.POSTGRES:
+                return self._get_postgresql_functions(schema)
+            # MySQL and other dialects do not have a routine inspector yet.
+            return []
         except SQLAlchemyError:
             return []
 
     def _get_postgresql_functions(self, schema: str) -> list[InspectedFunction]:
-        # TODO: review this function (it is not finished)
-        self._ensure_connected()
-        schema_filter = f"AND n.nspname = '{schema}'" if schema else ""
-        if self._is_readonly:
-            schema_filter += " AND n.nspname NOT IN ('pg_temp_1', 'pg_toast_temp_1')"
-            schema_filter += " AND UPPER(pg_get_functiondef(p.oid)) NOT LIKE '%DELETE%'"
-            schema_filter += " AND UPPER(pg_get_functiondef(p.oid)) NOT LIKE '%UPDATE%'"
-            schema_filter += " AND UPPER(pg_get_functiondef(p.oid)) NOT LIKE '%INSERT%'"
-            schema_filter += " AND UPPER(pg_get_functiondef(p.oid)) NOT LIKE '%DROP%'"
-            schema_filter += " AND UPPER(pg_get_functiondef(p.oid)) NOT LIKE '%ALTER%'"
+        """Discover PostgreSQL functions (``pg_proc.prokind = 'f'``).
 
-        types = "('f')"  # To include only functions
-
-        query = text(
-            f"""
-                SELECT
-                    n.nspname as schema_name,
-                    p.proname as procedure_name,
-                    pg_get_function_result(p.oid) as return_type,
-                    params.param_name,
-                    format_type(params.param_type, NULL) as param_type_name,
-                    params.param_position
-                FROM pg_proc p
-                JOIN pg_namespace n ON p.pronamespace = n.oid
-                CROSS JOIN LATERAL (
-                    SELECT *
-                    FROM ROWS FROM (
-                        unnest(COALESCE(p.proargnames, ARRAY_FILL(NULL::text, ARRAY[p.pronargs]))),
-                        unnest(COALESCE(p.proallargtypes, p.proargtypes::oid[])),
-                        generate_series(1, GREATEST(
-                            array_length(COALESCE(p.proallargtypes, p.proargtypes::oid[]), 1),
-                            p.pronargs
-                        ))
-                    ) AS t(param_name, param_type, param_position)
-                    WHERE t.param_type IS NOT NULL
-                ) params
-                WHERE p.prokind IN {types}
-                  {schema_filter}
-                AND n.nspname NOT IN ('pg_catalog', 'information_schema')
-                ORDER BY n.nspname, p.proname, params.param_position
-            """
-        )
-
-        functions = []
-        try:
-            if not self._engine:
-                return []
-            conn = self._engine.connect()
-            result = conn.execute(query)
-            current_function = None
-
-            for row in result:
-                schema, name, return_type, param_name, param_type, param_position = (
-                    row[0],
-                    row[1],
-                    row[2],
-                    row[3],
-                    row[4],
-                    row[5],
-                )
-                if current_function is None or (
-                    current_function.schema != schema or current_function.name != name
-                ):
-                    if current_function is not None:
-                        functions.append(current_function)
-                    current_function = InspectedFunction()
-                    current_function.schema = schema
-                    current_function.name = name
-                    current_function.return_types = [return_type]
-                    current_function.parameters = []
-                if (
-                    (param_name or param_position)
-                    and current_function
-                    and current_function.parameters
-                ):
-                    parameter = InspectedFunctionParams()
-                    parameter.name = (
-                        param_name if param_name else f"arg{param_position}"
-                    )
-                    parameter.data_type = param_type
-                    current_function.parameters.append(parameter)
-
-            if current_function is not None:
-                functions.append(current_function)
-        except Exception:
-            return []
-        return functions
+        Overloads are returned as separate objects keyed by their OID,
+        zero-argument functions are included with an empty parameter list,
+        and IN/OUT/INOUT modes are preserved for the call hint.
+        """
+        engine = self._engine
+        if engine is None:
+            self._ensure_connected()
+            engine = self._engine
+        return discover_postgres_functions(engine=engine, schema=schema)
 
     def _get_sqlserver_functions(self, schema: str) -> list[InspectedFunction]:
         schema_filter = f"AND s.name = '{schema}'" if schema else ""

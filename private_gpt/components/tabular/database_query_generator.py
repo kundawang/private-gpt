@@ -812,6 +812,16 @@ class DatabaseQueryGenerator:
                 " For DB2 procedures: input parameters (Params) use literal values, output parameters (Returns) use '?' placeholders."
                 " Example with 1 input + 3 outputs: CALL schema.procedure_name('value1', ?, ?, ?);"
             )
+        if classify_dialect(value) == DatabaseDialect.POSTGRES:
+            system_prompt += (
+                " For PostgreSQL: invoke listed functions with "
+                "SELECT schema.function_name(input arguments) and procedures with "
+                "CALL schema.procedure_name(input arguments); follow each object's "
+                "'Call:' hint for the exact argument shape. Parameters marked OUT "
+                "are returned as result columns: pass NULL in their CALL position "
+                "for procedures and omit them from SELECT calls for functions. "
+                "INOUT parameters are passed and returned."
+            )
         return system_prompt
 
     def _build_system_prompt(self, schemas: list[InspectedSchema]) -> str:

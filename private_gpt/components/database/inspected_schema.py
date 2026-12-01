@@ -121,24 +121,35 @@ class InspectedProcedureParams:
     data_type: str
     all_parameters: str | None = None
     comment: str | None = None
+    # Parameter direction normalized to "IN", "OUT", "INOUT" or
+    # "VARIADIC". None for dialects that do not report directions.
+    mode: str | None = None
 
     def __str__(self) -> str:
         comment = f"-- {self.comment}" if self.comment else ""
         if self.all_parameters:
             return self.all_parameters + comment
-        return f"{self.name} {_clean_types(self.data_type)} {comment}".strip()
+        direction = f"{self.mode} " if self.mode else ""
+        return (
+            f"{direction}{self.name} {_clean_types(self.data_type)} {comment}".strip()
+        )
 
 
 class InspectedProcedure(InspectedDatabaseObject):
     parameters: list[InspectedProcedureParams] | None = None
     return_types: list[str] | None = None
     comment: str | None = None
+    # Ready-to-adapt invocation skeleton, e.g.
+    # "CALL schema.proc(in_arg, NULL)" for a procedure with an OUT param.
+    call_hint: str | None = None
 
     def get_type(self) -> str:
         return DatabaseObjectType.PROCEDURE
 
     def __str__(self) -> str:
         result = f"Procedure: {self.schema}.{self.name}"
+        if self.call_hint:
+            result += f"{SEPARATION}Call: {self.call_hint}"
         if self.comment:
             result += f"-- {self.comment}{SEPARATION}"
         if self.parameters:
@@ -173,24 +184,35 @@ class InspectedFunctionParams:
     data_type: str
     all_parameters: str | None = None
     comment: str | None = None
+    # Parameter direction normalized to "IN", "OUT", "INOUT" or
+    # "VARIADIC". None for dialects that do not report directions.
+    mode: str | None = None
 
     def __str__(self) -> str:
         comment = f"-- {self.comment}" if self.comment else ""
         if self.all_parameters:
             return self.all_parameters + comment
-        return f"{self.name} {_clean_types(self.data_type)} {comment}".strip()
+        direction = f"{self.mode} " if self.mode else ""
+        return (
+            f"{direction}{self.name} {_clean_types(self.data_type)} {comment}".strip()
+        )
 
 
 class InspectedFunction(InspectedDatabaseObject):
     parameters: list[InspectedFunctionParams] | None = None
     return_types: list[str] | None = None
     comment: str | None = None
+    # Ready-to-adapt invocation skeleton, e.g.
+    # "SELECT schema.func(in_arg)" for a function called with SELECT.
+    call_hint: str | None = None
 
     def get_type(self) -> str:
-        return DatabaseObjectType.PROCEDURE
+        return DatabaseObjectType.FUNCTION
 
     def __str__(self) -> str:
         result = f"Function: {self.schema}.{self.name}"
+        if self.call_hint:
+            result += f"{SEPARATION}Call: {self.call_hint}"
         if self.comment:
             result += f"-- {self.comment}{SEPARATION}"
         if self.parameters:
