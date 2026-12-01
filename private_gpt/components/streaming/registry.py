@@ -35,12 +35,13 @@ def _redis_stream_provider(settings: Settings) -> StreamService:
 
 
 def _memory_stream_provider(settings: Settings) -> StreamService:
-    del settings
     from private_gpt.components.streaming.providers.in_memory_stream_service import (
         InMemoryStreamService,
     )
 
-    return InMemoryStreamService()
+    return InMemoryStreamService(
+        max_stream_length=settings.stream.maximum_stream_length
+    )
 
 
 _PROVIDERS: dict[str, StreamProvider] = {

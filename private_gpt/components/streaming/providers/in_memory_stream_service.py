@@ -4,12 +4,17 @@ from collections import defaultdict
 from datetime import UTC, datetime
 from typing import Any
 
+from private_gpt.components.streaming.providers.cursor import (
+    CursorUnknownError,
+    classify_missing_cursor,
+)
 from private_gpt.components.streaming.providers.models import (
     StreamMetadata,
     StreamStatus,
 )
 from private_gpt.components.streaming.providers.stream_service import (
     Event,
+    StoredEvent,
     StreamService,
 )
 
@@ -17,7 +22,7 @@ from private_gpt.components.streaming.providers.stream_service import (
 class InMemoryStreamService(StreamService):
     """Simple in-memory implementation that mimics Redis behavior exactly."""
 
-    def __init__(self) -> None:
+    def __init__(self, max_stream_length: int | None = None) -> None:
         # Mimic Redis: separate storage for metadata (hash) and events (stream)
         self._metadata: dict[str, StreamMetadata] = {}  # Like Redis hash
         self._events: dict[
@@ -28,6 +33,8 @@ class InMemoryStreamService(StreamService):
         self._lock = asyncio.Lock()
         # Per-stream waiters: readers park here instead of sleeping
         self._waiters: dict[str, set[asyncio.Event]] = defaultdict(set)
+        # Mirror Redis XADD MAXLEN: None keeps the full append-only log.
+        self._max_stream_length = max_stream_length
 
     async def create_stream(
         self,
@@ -113,7 +120,14 @@ class InMemoryStreamService(StreamService):
             self._event_counters[correlation_id] += 1
             message_id = f"{int(datetime.now(UTC).timestamp() * 1000)}-{self._event_counters[correlation_id]}"
 
-            self._events[correlation_id].append((message_id, event_data))
+            stream_events = self._events[correlation_id]
+            stream_events.append((message_id, event_data))
+            if (
+                self._max_stream_length is not None
+                and len(stream_events) > self._max_stream_length
+            ):
+                # Exact MAXLEN trimming, matching Redis XADD MAXLEN <n>.
+                del stream_events[: len(stream_events) - self._max_stream_length]
             for waiter in list(self._waiters.get(correlation_id, set())):
                 waiter.set()
             return message_id
@@ -137,47 +151,56 @@ class InMemoryStreamService(StreamService):
                 result[correlation_id] = last_id
         return result
 
-    async def read_events(
+    def _read_available_records(
+        self,
+        correlation_id: str,
+        last_id: str,
+        count: int | None,
+    ) -> tuple[list[StoredEvent], str]:
+        """Non-blocking snapshot of records strictly after ``last_id``."""
+        if correlation_id not in self._events:
+            return [], last_id
+
+        events = self._events[correlation_id]
+
+        # Find events after last_id.  A cursor that is absent (e.g. it was
+        # trimmed) is treated as "start of the retained window" here for the
+        # lenient read path; the HTTP resume path validates cursors up front
+        # via resolve_resume_id and rejects expired/unknown ones explicitly.
+        start_idx = 0
+        if last_id != "0":
+            for i, (msg_id, _) in enumerate(events):
+                if msg_id == last_id:
+                    start_idx = i + 1
+                    break
+
+        available_events = events[start_idx:]
+        if count is not None:
+            available_events = available_events[:count]
+
+        records = [
+            StoredEvent(event_id=msg_id, data=data) for msg_id, data in available_events
+        ]
+        next_last_id = records[-1].event_id if records else last_id
+        return records, next_last_id
+
+    async def read_event_records(
         self,
         correlation_id: str,
         last_id: str = "0",
         count: int | None = None,
         block_ms: int | None = None,
-    ) -> tuple[list[str], str]:
-        """Read raw event data from stream and return next last_id."""
-
-        # Non-blocking read
-        def _read_available() -> tuple[list[str], str]:
-            if correlation_id not in self._events:
-                return [], last_id
-
-            events = self._events[correlation_id]
-
-            # Find events after last_id
-            start_idx = 0
-            if last_id != "0":
-                for i, (msg_id, _) in enumerate(events):
-                    if msg_id == last_id:
-                        start_idx = i + 1
-                        break
-
-            # Get events from start_idx
-            available_events = events[start_idx:]
-            if count is not None:
-                available_events = available_events[:count]
-
-            event_data = [data for _, data in available_events]
-            next_last_id = available_events[-1][0] if available_events else last_id
-
-            return event_data, next_last_id
-
+    ) -> tuple[list[StoredEvent], str]:
+        """Read ``(id, data)`` records after ``last_id``, blocking if empty."""
         waiter: asyncio.Event | None = None
         async with self._lock:
-            event_data, next_last_id = _read_available()
+            records, next_last_id = self._read_available_records(
+                correlation_id, last_id, count
+            )
             metadata = self._metadata.get(correlation_id)
             finished = metadata is not None and metadata.completed_at is not None
             # A finished stream gets no more events: return instead of blocking.
-            if not event_data and block_ms and not finished:
+            if not records and block_ms and not finished:
                 # Register waiter atomically with the "no events" check so we
                 # cannot miss a push_event that fires between check and wait.
                 waiter = asyncio.Event()
@@ -193,9 +216,50 @@ class InMemoryStreamService(StreamService):
                 async with self._lock:
                     self._waiters[correlation_id].discard(waiter)
             async with self._lock:
-                event_data, next_last_id = _read_available()
+                records, next_last_id = self._read_available_records(
+                    correlation_id, last_id, count
+                )
 
-        return event_data, next_last_id
+        return records, next_last_id
+
+    async def read_events(
+        self,
+        correlation_id: str,
+        last_id: str = "0",
+        count: int | None = None,
+        block_ms: int | None = None,
+    ) -> tuple[list[str], str]:
+        """Read raw event data from stream and return next last_id."""
+        records, next_last_id = await self.read_event_records(
+            correlation_id=correlation_id,
+            last_id=last_id,
+            count=count,
+            block_ms=block_ms,
+        )
+        return [record.data for record in records], next_last_id
+
+    async def resolve_resume_id(
+        self,
+        correlation_id: str,
+        cursor_id: str,
+    ) -> str:
+        """Validate a native cursor against the retained in-memory log."""
+        if cursor_id == "0":
+            return "0"
+
+        async with self._lock:
+            events = self._events.get(correlation_id)
+            if events is None:
+                raise CursorUnknownError(
+                    f"Stream {correlation_id!r} has no event log.",
+                    cursor=cursor_id,
+                )
+            for msg_id, _ in events:
+                if msg_id == cursor_id:
+                    return cursor_id
+
+            oldest_id = events[0][0] if events else None
+            raise classify_missing_cursor(cursor_id, oldest_id)
 
     async def stream_exists(self, correlation_id: str) -> bool:
         """Check if stream exists."""

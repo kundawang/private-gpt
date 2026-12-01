@@ -61,7 +61,35 @@ Connect an SSE client to receive events as the model generates them. Events foll
 curl http://localhost:8080/v1/messages/async/msg_01abc.../stream
 ```
 
-The connection stays open until the job completes, fails, or is cancelled. You can connect and disconnect at any time — the stream replays from the last position on reconnect.
+The connection stays open until the job completes, fails, or is cancelled. You can connect and disconnect at any time.
+
+### Resuming after a disconnect (Last-Event-ID)
+
+Every SSE event is framed with a stable `id:` cursor that is bound to the `message_id` and the underlying stream position (the in-memory broker and Redis Streams use the same cursor semantics). A standard SSE client remembers the last `id:` it received and sends it back automatically as the `Last-Event-ID` request header on reconnect. The server then replays **only the events after that cursor** and continues with live events, so text deltas and tool operations are never applied twice:
+
+```bash
+# First connection: capture the last `id:` line from the stream.
+curl -N http://localhost:8080/v1/messages/async/msg_01abc.../stream
+
+# Reconnect with the cursor (browsers/EventSource do this automatically).
+curl -N -H "Last-Event-ID: pgpt-cursor-v1.eyJzIjoibXNnXzAxYWJjIiwiaSI6IjE3MzIw..." \
+  http://localhost:8080/v1/messages/async/msg_01abc.../stream
+
+# Clients that cannot set headers may use the query parameter instead;
+# the header takes precedence when both are present.
+curl -N "http://localhost:8080/v1/messages/async/msg_01abc.../stream?last_event_id=pgpt-cursor-v1..."
+```
+
+A missing or `0` cursor replays the full retained log from the beginning (the behaviour for a first connection). Cursor validation happens before any SSE bytes are sent, so an unacceptable cursor returns a JSON error and never restarts the model run or re-executes tools:
+
+| Status | `detail.code` | Meaning |
+|---|---|---|
+| `400` | `cursor_unknown` | Malformed cursor or an id not present in the stream log |
+| `403` | `cursor_wrong_session` | The cursor was minted for a different `message_id` |
+| `410` | `cursor_expired` | The cursor points at an event evicted by stream retention (`MAXLEN`/TTL); start a fresh subscription |
+| `404` | — | The `message_id` itself does not exist |
+
+The background job is started exactly once by `POST /v1/messages/async`; opening or resuming a stream is a read-only subscription to the event log and does not start a new model/tool run.
 
 ---
 

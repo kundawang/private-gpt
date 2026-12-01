@@ -5,12 +5,14 @@ from typing import Any
 from injector import inject, singleton
 from pydantic import BaseModel
 
+from private_gpt.components.streaming.providers.cursor import parse_wire_cursor
 from private_gpt.components.streaming.providers.models import StreamMetadata
 from private_gpt.components.streaming.stream.event_handler import EventHandler
 from private_gpt.components.streaming.stream.stream_processor import StreamProcessor
 from private_gpt.components.streaming.stream.stream_reader import (
     AdaptiveStreamReader,
     StreamReader,
+    TaggedEvent,
 )
 from private_gpt.components.streaming.stream_component import StreamComponent
 from private_gpt.settings.settings import Settings
@@ -114,6 +116,41 @@ class StreamManager:
             stop_event=stop_event,
         ):
             yield event
+
+    async def resolve_resume_cursor(
+        self,
+        correlation_id: str,
+        wire_cursor: str | None,
+    ) -> str:
+        """Validate an HTTP-supplied resume cursor.
+
+        Decodes the session-bound wire token (rejecting cursors that belong
+        to another message), then asks the broker to confirm the native id
+        is still inside the retained log.  Returns the native ``last_id`` to
+        read after (``"0"`` for a fresh subscription).  Raises a
+        ``CursorError`` subclass for unknown/expired/foreign cursors.
+
+        This is a read-only validation: it never starts processing or
+        re-executes anything.
+        """
+        native_id = parse_wire_cursor(wire_cursor, correlation_id)
+        return await self.stream_service.resolve_resume_id(correlation_id, native_id)
+
+    async def stream_tagged_events(
+        self,
+        event_handler: EventHandler,
+        correlation_id: str,
+        last_id: str = "0",
+        stop_event: asyncio.Event | None = None,
+    ) -> AsyncGenerator[TaggedEvent, None]:
+        """Stream ``(stable_cursor_id, event)`` frames for the SSE endpoint."""
+        async for tagged_event in await self.reader.stream_tagged_events(
+            event_handler=event_handler,
+            correlation_id=correlation_id,
+            last_id=last_id,
+            stop_event=stop_event,
+        ):
+            yield tagged_event
 
     async def clean_up_stream(self, correlation_id: str) -> None:
         """Clean up a specific stream."""

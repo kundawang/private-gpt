@@ -3,11 +3,12 @@ import contextlib
 import logging
 from collections import defaultdict
 from collections.abc import AsyncGenerator
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, NamedTuple
 
 from injector import inject, singleton
 from pydantic import BaseModel
 
+from private_gpt.components.streaming.providers.cursor import encode_cursor
 from private_gpt.components.streaming.providers.models import StreamStatus
 from private_gpt.components.streaming.stream.event_handler import EventHandler
 from private_gpt.components.streaming.stream_component import StreamComponent
@@ -28,6 +29,18 @@ TERMINAL_STATUSES: Final[set[StreamStatus]] = {
     StreamStatus.CANCELLED,
     StreamStatus.ERROR,
 }
+
+
+class TaggedEvent(NamedTuple):
+    """A deserialized event paired with its stable SSE cursor id.
+
+    ``cursor_id`` is the opaque, session-bound wire cursor emitted in the
+    SSE ``id:`` field (see
+    :func:`private_gpt.components.streaming.providers.cursor.encode_cursor`).
+    """
+
+    cursor_id: str
+    event: BaseModel
 
 
 def _woken_early(started: float, now: float, block_ms: int) -> bool:
@@ -306,6 +319,145 @@ class StreamReader:
                         break
                     for event in events:
                         yield event
+
+        return get()
+
+    async def stream_tagged_events(
+        self,
+        event_handler: EventHandler,
+        correlation_id: str,
+        last_id: str = "0",
+        block_ms: int | None = None,
+        stop_event: asyncio.Event | None = None,
+    ) -> AsyncGenerator[TaggedEvent, None]:
+        """Stream events with their stable per-event cursor ids.
+
+        Mirrors :meth:`stream_events` (blocking producer, terminal detection
+        and final drain) but reads ``(id, data)`` records so each yielded
+        :class:`TaggedEvent` carries the session-bound cursor that the SSE
+        layer puts in the ``id:`` field.  Starting at a validated
+        ``last_id`` replays exactly the suffix after that cursor and then
+        follows live writes; this read path never starts or restarts the
+        model producer.
+        """
+        stop_event = stop_event or asyncio.Event()
+        block_ms = block_ms if block_ms is not None else DEFAULT_BLOCK_MS
+        event_queue: asyncio.Queue[list[TaggedEvent] | None] = asyncio.Queue()
+
+        async def produce_events(current_last_id: str) -> None:
+            try:
+                cached_events: list[BaseModel] | None = None
+                last_status_check: float = 0.0  # 0 → check on first idle cycle
+
+                while not stop_event.is_set():
+                    read_started = asyncio.get_event_loop().time()
+                    (
+                        records,
+                        current_last_id,
+                    ) = await self.stream_service.read_event_records(
+                        correlation_id=correlation_id,
+                        last_id=current_last_id,
+                        block_ms=block_ms,
+                    )
+
+                    if records:
+                        tagged_batch: list[TaggedEvent] = []
+                        deserialized_batch: list[BaseModel] = []
+                        for record in records:
+                            try:
+                                event = event_handler.deserialize(record.data)
+                            except Exception as e:
+                                logger.error(
+                                    f"Error deserializing event {record.event_id}: {e}"
+                                )
+                                continue
+                            tagged_batch.append(
+                                TaggedEvent(
+                                    cursor_id=encode_cursor(
+                                        correlation_id, record.event_id
+                                    ),
+                                    event=event,
+                                )
+                            )
+                            deserialized_batch.append(event)
+
+                        if tagged_batch:
+                            cached_events = deserialized_batch
+                            await event_queue.put(tagged_batch)
+                            if await self.ends_stream(
+                                event_handler, deserialized_batch
+                            ):
+                                break
+                    else:
+                        current_time = asyncio.get_event_loop().time()
+                        if (
+                            _woken_early(read_started, current_time, block_ms)
+                            or (current_time - last_status_check)
+                            >= STATUS_CHECK_INTERVAL
+                        ):
+                            if await self.check_terminal_status(
+                                correlation_id,
+                                event_handler,
+                                cached_events,
+                            ):
+                                break
+                            last_status_check = current_time
+
+                records, _ = await self.stream_service.read_event_records(
+                    correlation_id=correlation_id,
+                    last_id=current_last_id,
+                )
+                if records:
+                    drain_batch: list[TaggedEvent] = []
+                    for record in records:
+                        try:
+                            event = event_handler.deserialize(record.data)
+                        except Exception as e:
+                            logger.error(
+                                f"Error deserializing drained event "
+                                f"{record.event_id}: {e}"
+                            )
+                            continue
+                        drain_batch.append(
+                            TaggedEvent(
+                                cursor_id=encode_cursor(
+                                    correlation_id, record.event_id
+                                ),
+                                event=event,
+                            )
+                        )
+                    if drain_batch:
+                        await event_queue.put(drain_batch)
+
+            except Exception as e:
+                logger.error(
+                    f"Tagged producer error for {correlation_id}: {e}",
+                    exc_info=True,
+                )
+            finally:
+                await event_queue.put(None)
+
+        async def get() -> AsyncGenerator[TaggedEvent, None]:
+            producer_task = asyncio.create_task(produce_events(last_id))
+
+            try:
+                while not stop_event.is_set():
+                    batch = await event_queue.get()
+                    if batch is None:
+                        break
+                    for tagged_event in batch:
+                        yield tagged_event
+            finally:
+                producer_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await producer_task
+
+                while not event_queue.empty():
+                    batch = event_queue.get_nowait()
+                    if batch is None:
+                        break
+                    for tagged_event in batch:
+                        yield tagged_event
 
         return get()
 
@@ -611,6 +763,35 @@ class AdaptiveStreamReader:
                 if not use_mux:
                     async with self._lock:
                         self._direct_count -= 1
+
+        return gen()
+
+    async def stream_tagged_events(
+        self,
+        event_handler: EventHandler,
+        correlation_id: str,
+        last_id: str = "0",
+        block_ms: int | None = None,
+        stop_event: asyncio.Event | None = None,
+    ) -> AsyncGenerator[TaggedEvent, None]:
+        """Resumable tagged reads always use the direct log reader.
+
+        The multiplexer's broadcast batches carry deserialized events without
+        per-record broker ids and are optimised for live fan-out of
+        same-process subscribers.  Reconnect/resume semantics need the stable
+        per-event cursor, so this path reads the append-only log directly
+        (one blocking read per connection, same as the untagged direct path).
+        """
+
+        async def gen() -> AsyncGenerator[TaggedEvent, None]:
+            async for tagged_event in await self.stream_reader.stream_tagged_events(
+                event_handler=event_handler,
+                correlation_id=correlation_id,
+                last_id=last_id,
+                block_ms=block_ms,
+                stop_event=stop_event,
+            ):
+                yield tagged_event
 
         return gen()
 

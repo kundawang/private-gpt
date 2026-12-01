@@ -12,6 +12,13 @@ class Event(NamedTuple):
     event_data: str
 
 
+class StoredEvent(NamedTuple):
+    """One appended stream record: its stable broker id and raw payload."""
+
+    event_id: str
+    data: str
+
+
 class StreamService(ABC):
     """Abstract base class for streaming services."""
 
@@ -74,6 +81,39 @@ class StreamService(ABC):
         block_ms: int | None = None,
     ) -> tuple[list[str], str]:
         """Read raw event data from stream."""
+        pass
+
+    @abstractmethod
+    async def read_event_records(
+        self,
+        correlation_id: str,
+        last_id: str = "0",
+        count: int | None = None,
+        block_ms: int | None = None,
+    ) -> tuple[list[StoredEvent], str]:
+        """Read ``(stable_event_id, raw_data)`` records after ``last_id``.
+
+        The returned ``next_last_id`` is the id of the last returned record
+        (or ``last_id`` when nothing was read).  Unlike :meth:`read_events`,
+        this preserves the broker-assigned ids that back the SSE ``id:``
+        cursor lines.
+        """
+        pass
+
+    @abstractmethod
+    async def resolve_resume_id(
+        self,
+        correlation_id: str,
+        cursor_id: str,
+    ) -> str:
+        """Validate a native resume cursor and return the id to read after.
+
+        ``cursor_id == "0"`` means replay from the beginning and always
+        succeeds.  A cursor that is unknown, malformed, expired (outside the
+        retained window) or otherwise unusable raises a
+        :class:`~private_gpt.components.streaming.providers.cursor.CursorError`
+        subclass.  Implementations must not start or restart any producer.
+        """
         pass
 
     @abstractmethod

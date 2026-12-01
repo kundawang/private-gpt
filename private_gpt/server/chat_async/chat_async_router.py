@@ -1,14 +1,15 @@
 from datetime import datetime
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Path, Query, Request
 from pydantic import BaseModel, Field
 from starlette.responses import StreamingResponse
 
+from private_gpt.components.streaming.providers.cursor import CursorError
 from private_gpt.components.streaming.providers.models import (
     StreamStatus,
 )
-from private_gpt.events.utils import to_sse_stream
+from private_gpt.events.utils import to_resumable_sse_stream
 from private_gpt.server.chat.chat_models import ChatBody
 from private_gpt.server.chat.chat_request_mapper import ChatRequestMapper
 from private_gpt.server.chat_async.chat_async_service import ChatAsyncService
@@ -357,6 +358,91 @@ async def chat_messages(
                 }
             },
         },
+        400: {
+            "model": OpenAPIValidationErrorResponse,
+            "description": (
+                "Invalid resume cursor: malformed Last-Event-ID or a cursor "
+                "that is not present in the stream's retained event log."
+            ),
+            "content": {
+                "application/json": {
+                    "examples": {
+                        "unknown_cursor": {
+                            "summary": "Unknown or malformed cursor",
+                            "value": {
+                                "detail": {
+                                    "code": "cursor_unknown",
+                                    "message": (
+                                        "Unknown resume cursor "
+                                        "'1732000000000-99': no event with "
+                                        "that id in this stream."
+                                    ),
+                                    "message_id": "msg_async_12345",
+                                    "cursor": "1732000000000-99",
+                                }
+                            },
+                        }
+                    }
+                }
+            },
+        },
+        403: {
+            "model": OpenAPIValidationErrorResponse,
+            "description": (
+                "The supplied cursor was minted for a different message/stream."
+            ),
+            "content": {
+                "application/json": {
+                    "examples": {
+                        "wrong_session_cursor": {
+                            "summary": "Cursor belongs to another session",
+                            "value": {
+                                "detail": {
+                                    "code": "cursor_wrong_session",
+                                    "message": (
+                                        "Cursor belongs to a different stream "
+                                        "('msg_async_67890'); it cannot resume "
+                                        "stream 'msg_async_12345'."
+                                    ),
+                                    "message_id": "msg_async_12345",
+                                    "cursor": "pgpt-cursor-v1.eyJzIjoibXNnX2FzeW5jXzY3ODkwIn0",
+                                }
+                            },
+                        }
+                    }
+                }
+            },
+        },
+        410: {
+            "model": OpenAPIValidationErrorResponse,
+            "description": (
+                "The cursor points at an event that was evicted from the "
+                "retention window (stream MAXLEN or TTL expiry)."
+            ),
+            "content": {
+                "application/json": {
+                    "examples": {
+                        "expired_cursor": {
+                            "summary": "Cursor expired/trimmed",
+                            "value": {
+                                "detail": {
+                                    "code": "cursor_expired",
+                                    "message": (
+                                        "Resume cursor '1732000000000-1' has "
+                                        "expired from the stream retention "
+                                        "window (oldest retained event is "
+                                        "'1732000000005-2'); please start a "
+                                        "fresh subscription."
+                                    ),
+                                    "message_id": "msg_async_12345",
+                                    "cursor": "1732000000000-1",
+                                }
+                            },
+                        }
+                    }
+                }
+            },
+        },
     },
 )
 async def observe_stream(
@@ -368,12 +454,51 @@ async def observe_stream(
             examples=["custom_msg_12345"],
         ),
     ],
+    last_event_id: Annotated[
+        str | None,
+        Header(
+            alias="Last-Event-ID",
+            description=(
+                "SSE resume cursor. Every emitted event carries a stable `id:` "
+                "value; a standard SSE client echoes the last received id here "
+                "after a disconnect. The server replays only events strictly "
+                "after this cursor and then continues with live events."
+            ),
+            examples=[
+                "pgpt-cursor-v1.eyJzIjoiY3VzdG9tX21zZ18xMjM0NSIsImkiOiIxNzMyMDAwMDAwMC0zIn0"
+            ],
+        ),
+    ] = None,
+    last_event_id_query: Annotated[
+        str | None,
+        Query(
+            alias="last_event_id",
+            description=(
+                "Alternative resume cursor for clients that cannot send the "
+                "`Last-Event-ID` header (e.g. plain browser EventSource setups "
+                "or curl-based reconnects). The header takes precedence."
+            ),
+        ),
+    ] = None,
 ) -> StreamingResponse:
     """Observe an asynchronous chat stream via Server-Sent Events.
 
     This endpoint provides a Server-Sent Events stream that delivers
     chat completion events in real-time. The events follow
     the same format as synchronous chat streaming responses.
+
+    Resumable cursors:
+    * Every stored event is framed with a stable SSE ``id:`` cursor that is
+      bound to this ``message_id``.
+    * Reconnect with the last received cursor via the standard
+      ``Last-Event-ID`` request header (or the ``last_event_id`` query
+      parameter). Only events after that cursor are replayed, followed by
+      live events — clients never see a text/tool event twice.
+    * An absent cursor (or ``0``) replays the full retained log from the
+      beginning, matching the original behaviour for first connections.
+    * Unknown, malformed, expired (trimmed/TTL) or foreign-session cursors
+      are rejected with a 4xx JSON error before any SSE bytes are sent. The
+      background model run is never restarted and tools are never re-run.
 
     Stream Lifecycle:
     1. Stream initiated via POST /v1/messages/async
@@ -383,22 +508,34 @@ async def observe_stream(
 
     Notes:
     * Stream remains active until message completion or cancellation
-    * Events are delivered in chronological order
+    * Events are delivered in chronological order with stable ids
     * Connection will automatically close when stream ends
     * Use appropriate SSE client libraries for robust event handling
     """
     chat_service: ChatAsyncService = request.state.injector.get(ChatAsyncService)
-    event_generator = await chat_service.get_stream_events(message_id)
+    cursor = last_event_id if last_event_id is not None else last_event_id_query
+    try:
+        event_generator = await chat_service.get_resumable_stream(message_id, cursor)
+    except CursorError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail=exc.to_detail(message_id),
+        ) from exc
     if event_generator is None:
         raise HTTPException(
             status_code=404,
             detail=f"Stream with message_id {message_id} not found",
         )
 
-    sse_stream = to_sse_stream(event_generator)
+    sse_stream = to_resumable_sse_stream(event_generator)
     return StreamingResponse(
         sse_stream,
         media_type="text/event-stream",
+        headers={
+            # Do not let proxies/browsers buffer the event stream.
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
     )
 
 

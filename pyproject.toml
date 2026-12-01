@@ -321,6 +321,10 @@ test = [
     "pytest-asyncio>=1.3.0,<2",
     "pytest-cov>=7,<8",
     "pytest-httpx>=0.36.0",
+    # In-process Redis Streams stand-in for resumable-cursor parity tests;
+    # Lua support (lupa) is used by the stream metadata EVAL on fakeredis.
+    "fakeredis>=2.41,<3",
+    "lupa>=2.0",
 ]
 typecheck = [
     "types-pyyaml>=6.0.12.12,<7",

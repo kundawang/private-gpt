@@ -10,12 +10,19 @@ from typing import Any, cast
 import redis.asyncio as redis  # type: ignore[import-untyped]
 from pydantic import BaseModel
 
+from private_gpt.components.streaming.providers.cursor import (
+    CursorExpiredError,
+    CursorUnknownError,
+    StreamId,
+    classify_missing_cursor,
+)
 from private_gpt.components.streaming.providers.models import (
     StreamMetadata,
     StreamStatus,
 )
 from private_gpt.components.streaming.providers.stream_service import (
     Event,
+    StoredEvent,
     StreamService,
 )
 
@@ -201,6 +208,10 @@ class RedisStreamService(StreamService):
                 stream_key,
                 event_fields,  # type: ignore
                 maxlen=self._config.max_stream_length,
+                # Exact trimming (MAXLEN <n>, no "~") so Redis retention
+                # matches the bounded in-memory log and cursor expiry is
+                # deterministic for small streams.
+                approximate=False,
             )
             await pipe.expire(stream_key, self._config.expiry_seconds)
             results = await pipe.execute()
@@ -218,6 +229,7 @@ class RedisStreamService(StreamService):
                     stream_key,
                     {"data": event_data},  # type: ignore[dict-item]
                     maxlen=self._config.max_stream_length,
+                    approximate=False,
                 )
             pipe.expire(stream_key, self._config.expiry_seconds)
             results = await pipe.execute()
@@ -243,6 +255,7 @@ class RedisStreamService(StreamService):
                         stream_key,
                         {"data": event_data},
                         maxlen=self._config.max_stream_length,
+                        approximate=False,
                     )
                     idx += 1
                 result_indices[correlation_id] = idx - 1
@@ -256,6 +269,31 @@ class RedisStreamService(StreamService):
             for correlation_id, result_idx in result_indices.items()
         }
 
+    async def read_event_records(
+        self,
+        correlation_id: str,
+        last_id: str = "0",
+        count: int | None = None,
+        block_ms: int | None = None,
+    ) -> tuple[list[StoredEvent], str]:
+        """Read ``(msg_id, data)`` records from the Redis stream."""
+        stream_key = self._get_stream_key(correlation_id)
+        events = await self._client.xread(
+            {stream_key: last_id}, count=count, block=block_ms
+        )
+
+        records: list[StoredEvent] = []
+        next_last_id = last_id
+
+        for _, msgs in events:
+            for msg_id, fields in msgs:
+                records.append(
+                    StoredEvent(event_id=str(msg_id), data=fields.get("data", ""))
+                )
+                next_last_id = str(msg_id)  # Use actual Redis message ID
+
+        return records, next_last_id
+
     async def read_events(
         self,
         correlation_id: str,
@@ -264,20 +302,60 @@ class RedisStreamService(StreamService):
         block_ms: int | None = None,
     ) -> tuple[list[str], str]:
         """Read raw event data from stream and return next last_id."""
-        stream_key = self._get_stream_key(correlation_id)
-        events = await self._client.xread(
-            {stream_key: last_id}, count=count, block=block_ms
+        records, next_last_id = await self.read_event_records(
+            correlation_id=correlation_id,
+            last_id=last_id,
+            count=count,
+            block_ms=block_ms,
         )
+        return [record.data for record in records], next_last_id
 
-        event_data = []
-        next_last_id = last_id
+    async def resolve_resume_id(
+        self,
+        correlation_id: str,
+        cursor_id: str,
+    ) -> str:
+        """Validate a native cursor against the Redis stream retention window."""
+        if cursor_id == "0":
+            return "0"
 
-        for _, msgs in events:
-            for msg_id, fields in msgs:
-                event_data.append(fields.get("data", ""))
-                next_last_id = msg_id  # Use actual Redis message ID
+        parsed = StreamId.parse(cursor_id)
+        if parsed is None:
+            raise CursorUnknownError(
+                f"Malformed Redis stream cursor id: {cursor_id!r}.",
+                cursor=cursor_id,
+            )
 
-        return event_data, next_last_id
+        stream_key = self._get_stream_key(correlation_id)
+
+        # Exact membership check: XRANGE key <id> <id> returns the entry iff
+        # the cursor still exists in the (possibly MAXLEN-trimmed) stream.
+        matching = await self._client.xrange(
+            stream_key, min=cursor_id, max=cursor_id, count=1
+        )
+        if matching:
+            return cursor_id
+
+        oldest_entries = await self._client.xrange(
+            stream_key, min="-", max="+", count=1
+        )
+        oldest_id = str(oldest_entries[0][0]) if oldest_entries else None
+        if oldest_id is not None:
+            raise classify_missing_cursor(cursor_id, oldest_id)
+
+        # The stream key itself is gone (expired TTL or deleted while the
+        # status hash lingered): the cursor can never be resumed from.
+        if await self._client.exists(stream_key):
+            raise CursorUnknownError(
+                f"Unknown resume cursor {cursor_id!r}: no event with that id.",
+                cursor=cursor_id,
+            )
+        raise CursorExpiredError(
+            f"Resume cursor {cursor_id!r} has expired: the event stream for "
+            f"{correlation_id!r} no longer exists (retention/TTL). Please "
+            "start a fresh subscription.",
+            cursor=cursor_id,
+        )
 
     async def stream_exists(self, correlation_id: str) -> bool:
         """Check if stream exists."""

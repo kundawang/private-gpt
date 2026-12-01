@@ -3,15 +3,17 @@ import asyncio
 import contextlib
 from collections import deque
 from collections.abc import AsyncGenerator
-from typing import cast
+from typing import TypeVar, cast
 
 from private_gpt.events.interceptors.base_event_interceptor import BaseEventInterceptor
-from private_gpt.events.models import Event, PingEvent
+from private_gpt.events.models import PingEvent
 
 _DEFAULT_PING_INTERVAL = 15
 
 _END = object()
 _PING = object()
+
+T = TypeVar("T")
 
 
 class PingEventInterceptor(BaseEventInterceptor):
@@ -21,15 +23,21 @@ class PingEventInterceptor(BaseEventInterceptor):
     loop timer marks idle periods. The previous version wrapped every
     ``queue.get`` in ``asyncio.wait_for``, which on Python 3.11 creates a Task
     per streamed event (~10% of the API event loop under load).
+
+    The interceptor is generic over the yielded item type: ordinary event
+    streams yield :class:`~private_gpt.events.models.Event` objects, while the
+    resumable SSE path feeds it cursor-bearing ``SSEFrame`` items, which are
+    passed through untouched; idle periods always produce a
+    :class:`PingEvent`.
     """
 
     def __init__(self, ping_interval: float | None = None):
         self.ping_interval = ping_interval or _DEFAULT_PING_INTERVAL
 
     async def intercept(
-        self, gen: AsyncGenerator[Event, None]
-    ) -> AsyncGenerator[Event, None]:
-        async def coro() -> AsyncGenerator[Event, None]:
+        self, gen: AsyncGenerator[T, None]
+    ) -> AsyncGenerator[T | PingEvent, None]:
+        async def coro() -> AsyncGenerator[T | PingEvent, None]:
             loop = asyncio.get_running_loop()
             items: deque[object] = deque()
             waiter: asyncio.Future[None] | None = None
@@ -77,7 +85,7 @@ class PingEventInterceptor(BaseEventInterceptor):
                     if item is _PING:
                         yield PingEvent()
                         continue
-                    yield cast(Event, item)
+                    yield cast(T, item)
 
                 if exception_holder:
                     raise exception_holder[0]

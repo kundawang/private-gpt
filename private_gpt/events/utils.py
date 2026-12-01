@@ -1,6 +1,6 @@
 from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import aclosing
-from typing import Any
+from typing import Any, NamedTuple
 
 from private_gpt.events.models import (
     ContentBlockType,
@@ -11,6 +11,18 @@ from private_gpt.events.models import (
     Usage,
 )
 from private_gpt.events.sse.sse_formatter import SSEFormatter
+
+
+class SSEFrame(NamedTuple):
+    """One SSE frame: a stable resume cursor (``id:`` value) plus the event.
+
+    ``cursor_id`` is ``None`` only for synthetic frames that have no position
+    in the append-only event log (e.g. keepalive pings before the first real
+    event); such frames are rendered without an ``id:`` line.
+    """
+
+    cursor_id: str | None
+    event: Event
 
 
 def to_message(
@@ -43,3 +55,26 @@ async def to_sse_stream(
     async with aclosing(event_generator):
         async for event in event_generator:
             yield SSEFormatter.to_sse_event(event)
+
+
+async def to_resumable_sse_stream(
+    frame_generator: AsyncGenerator[SSEFrame | Event, None],
+) -> AsyncIterator[str]:
+    """Render a cursor-aware SSE stream.
+
+    Accepted items are either :class:`SSEFrame` (stored chat events carrying
+    their stable cursor) or bare :class:`Event` instances produced by the
+    ping interceptor.  Synthetic ping events are stamped with the last
+    delivered cursor so a reconnect after a keepalive resumes at exactly the
+    last real event; a ping before any real event is rendered without an
+    ``id:`` line and therefore does not move the client's position.
+    """
+    last_cursor: str | None = None
+    async with aclosing(frame_generator):
+        async for item in frame_generator:
+            if isinstance(item, SSEFrame):
+                if item.cursor_id:
+                    last_cursor = item.cursor_id
+                yield SSEFormatter.to_sse_frame(item)
+            else:
+                yield SSEFormatter.to_sse_frame(SSEFrame(last_cursor, item))
