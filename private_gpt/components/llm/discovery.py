@@ -231,6 +231,7 @@ def _get_tokenizer_mode(
     model_infos: list[ModelInfoOutput],
     api_base: str,
     api_key: str | None,
+    timeout: float = DEFAULT_DISCOVERY_TIMEOUT,
 ) -> str:
     if not model_infos:
         return str(DEFAULT_MODELS_VALUES["tokenizer_mode"])
@@ -241,6 +242,7 @@ def _get_tokenizer_mode(
         "remote",
         api_base=api_base,
         api_key=api_key,
+        probe_timeout=timeout,
     ):
         return "remote"
 
@@ -270,6 +272,7 @@ def get_models(
         model_infos,
         api_base=api_base,
         api_key=api_key,
+        timeout=timeout,
     )
 
     # For real OpenAI, determine api_type per model (some models are responses-only).

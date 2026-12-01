@@ -50,7 +50,19 @@ class LLMFactory(ABC):
         """Load tokenizer if specified in model config."""
         try:
             tokenizer_mode = model_config.tokenizer_mode or "default"
-            resolved_model_id = model_config.tokenizer or ""
+            if tokenizer_mode == "remote":
+                # The remote /tokenize protocol may require the served model
+                # id (e.g. vLLM's {"model": ...} field). An explicit
+                # tokenizer model id wins; otherwise use the provider model
+                # identifier / internal name.
+                resolved_model_id = (
+                    model_config.tokenizer
+                    or model_config.alias
+                    or model_config.name
+                    or ""
+                )
+            else:
+                resolved_model_id = model_config.tokenizer or ""
 
             cache_key = f"{tokenizer_mode}::{resolved_model_id}"
             if cache_key in CACHE_TOKENIZER:
