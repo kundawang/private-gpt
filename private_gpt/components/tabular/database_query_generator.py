@@ -44,6 +44,11 @@ from private_gpt.components.database.inspector_interface import (
 from private_gpt.components.database.procedure_inspector import (
     DatabaseProcedureInspector,
 )
+from private_gpt.components.database.sql_guard import (
+    ReadOnlySqlViolation,
+    is_readonly_sql,
+    validate_readonly_sql,
+)
 from private_gpt.components.database.table_inspector import DatabaseTableInspector
 from private_gpt.components.database.view_inspector import DatabaseViewInspector
 from private_gpt.components.llm.llm_component import LLMComponent
@@ -356,21 +361,18 @@ class DatabaseQueryGenerator:
             return None
 
     def _is_readonly_query(self, sql: str) -> bool:
-        with contextlib.suppress(Exception):
-            parsed = sqlglot.parse_one(sql, dialect=self._dialect)
-            return parsed.find(sqlglot.expressions.Select) is not None and not any(
-                parsed.find(expr)
-                for expr in [
-                    sqlglot.expressions.Insert,
-                    sqlglot.expressions.Update,
-                    sqlglot.expressions.Delete,
-                    sqlglot.expressions.Drop,
-                    sqlglot.expressions.Create,
-                    sqlglot.expressions.Alter,
-                ]
-            )
+        return is_readonly_sql(sql, dialect=self._dialect)
 
-        return False  # If parsing fails, assume unsafe
+    def _assert_readonly_sql(self, sql: str) -> None:
+        """Reject non read-only SQL before any database call is made.
+
+        The full SQL text -- not just its first statement -- is parsed and
+        validated. Raises :class:`ReadOnlySqlViolation` for stacked
+        statements, data-modifying CTEs, SELECT INTO, any DDL/DML and
+        unparseable input. No connection is opened on the rejection path.
+        """
+        if self.is_readonly:
+            validate_readonly_sql(sql, dialect=self._dialect)
 
     def _create_transaction_template(self) -> str:
         """Generate transaction template using SQLGlot transpilation."""
@@ -524,6 +526,7 @@ class DatabaseQueryGenerator:
 
     def _query(self, query: str, execute_batch: bool = False) -> QueryResult:
         def execute_query(q: str) -> QueryResult:
+            self._assert_readonly_sql(q)
             safe_query = self._create_safe_query_block([q])
             conn = self._ensure_connected()
             cursor = conn.execute(text(safe_query))
@@ -542,6 +545,7 @@ class DatabaseQueryGenerator:
             start_time = time.perf_counter()
             all_rows: list[Row[Any]] = []
 
+            self._assert_readonly_sql(q)
             safe_query = self._create_safe_query_block([q])
             conn = self._ensure_connected()
 
@@ -621,6 +625,10 @@ class DatabaseQueryGenerator:
         # 1. Try to run the query as-is
         try:
             original_sql = self._extract_sql_code(query, transpile_sql=False)
+            # Validate the exact SQL that would be sent to the database --
+            # after markdown/ANSI extraction, before any engine or connection
+            # is created. A rejected query performs zero executions.
+            self._assert_readonly_sql(original_sql)
             result = exec_func(original_sql)
             # TODO: review for add cursor support
             # result = self._check_result(result)
@@ -768,6 +776,23 @@ class DatabaseQueryGenerator:
                     rows_text="No relevant tables found to answer the question.",
                     row_count=0,
                 )
+
+            # Enforce the read-only policy on the complete generated SQL
+            # before any execution attempt. Validate the extracted SQL (the
+            # exact text that would be executed), tolerating the model's
+            # markdown/ANSI wrapping. A violation is a deterministic failure:
+            # retrying cannot fix it, so return it directly instead of
+            # spending retries (and without opening any connection).
+            if self.is_readonly:
+                extracted_sql = self._extract_sql_code(sql_query, transpile_sql=False)
+                try:
+                    validate_readonly_sql(extracted_sql, dialect=self._dialect)
+                except ReadOnlySqlViolation as error:
+                    return QueryResult(
+                        query=sql_query,
+                        error=ErrorQueryResult(str(error)),
+                        row_count=-1,
+                    )
 
             result = await self._query_batched_stream(sql_query)
             if result and not result.error:
@@ -1328,6 +1353,9 @@ class DatabaseQueryGenerator:
         self._disconnect()
 
     def _execute_db2_procedure(self, call_statement: str) -> QueryResult:
+        # The native ibm_db connection bypasses the SQLAlchemy execution
+        # path, so enforce the read-only policy here as well.
+        self._assert_readonly_sql(call_statement)
         try:
             proc_name, param_values, out_indices = self._parse_call_statement(
                 call_statement
