@@ -1,3 +1,4 @@
+import base64
 import tempfile
 import uuid
 from pathlib import Path
@@ -32,6 +33,11 @@ def _use_celery_ingestion(injector: MockInjector) -> None:
         injector=injector.test_injector,
     )
     injector.bind_mock(IngestionSchedulerFactory, factory)
+
+
+def _as_base64_data_uri(path: Path) -> str:
+    """Encode a fixture as an inline URI a remote ingest may accept."""
+    return "data:text/plain;base64," + base64.b64encode(path.read_bytes()).decode()
 
 
 def test_ingest_accepts_txt_files(
@@ -137,7 +143,7 @@ def test_ingest_uri_async(
     ):
         path = Path(__file__).parents[0] / "test.txt"
         ingest_uri_body = IngestBody(
-            input=UriArtifact(value=str(path)),
+            input=UriArtifact(value=_as_base64_data_uri(path)),
             metadata={"file_name": "test.txt"},
             collection=collection,
             artifact="artifact_id",
