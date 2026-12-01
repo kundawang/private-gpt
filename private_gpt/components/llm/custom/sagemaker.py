@@ -12,7 +12,7 @@ from llama_index.core.base.llms.generic_utils import (
     completion_response_to_chat_response,
     stream_completion_response_to_chat_response,
 )
-from llama_index.core.bridge.pydantic import Field
+from llama_index.core.bridge.pydantic import Field, PrivateAttr
 from llama_index.core.llms import (
     CompletionResponse,
     CustomLLM,
@@ -42,6 +42,127 @@ logger = logging.getLogger(__name__)
 
 _MAX_RETRIES = 5
 _JITTER = (5.0, 20.0)
+
+#: Maximum length of a response body preview included in diagnostic errors.
+_RESPONSE_PREVIEW_LIMIT = 200
+
+
+class SageMakerResponseError(ValueError):
+    """A SageMaker response violated the expected JSON response contract.
+
+    The non-streaming SageMaker Runtime endpoint used by this adapter returns
+    a JSON array of generation results, each containing a string
+    ``generated_text`` field. Raising this error keeps malformed or hostile
+    response content out of any code-execution path and gives callers a
+    diagnostic message describing the contract violation.
+
+    Messages never contain AWS credentials, signing material, or other
+    secrets: they only describe the observed response shape and a short
+    truncated preview of the response body.
+    """
+
+
+def parse_sagemaker_response(response: str | bytes, prompt: str) -> str:
+    """Validate a non-streaming SageMaker response and extract the completion.
+
+    Contract (the Hugging Face text-generation / TGI ``invoke`` shape):
+
+    * the body is a JSON-encoded *array* of result objects;
+    * the first result is an object with a ``generated_text`` field;
+    * ``generated_text`` is a JSON string.
+
+    Two legitimate output shapes are handled consistently for the sync and
+    async paths:
+
+    * the endpoint echoes the request prompt and appends the completion
+      (``generated_text`` starts with ``prompt``); the echoed prefix is
+      stripped;
+    * the endpoint returns only the generated completion; the whole
+      ``generated_text`` value is returned.
+
+    The response is parsed with :func:`json.loads` only. Response bytes are
+    never evaluated (for example via ``eval``) or otherwise executed.
+
+    Args:
+        response: The raw response body as ``str`` or UTF-8 ``bytes``.
+        prompt: The exact prompt that was sent to the endpoint, used to strip
+            an echoed prompt prefix.
+
+    Returns:
+        The model completion text.
+
+    Raises:
+        SageMakerResponseError: If the body is not valid UTF-8 JSON or does
+            not match the response contract.
+    """
+    if isinstance(response, bytes):
+        try:
+            response = response.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise SageMakerResponseError(
+                "SageMaker response body is not valid UTF-8, so it cannot "
+                "satisfy the JSON array contract."
+            ) from exc
+
+    try:
+        payload = json.loads(response)
+    except json.JSONDecodeError as exc:
+        logger.warning(
+            "Rejected malformed SageMaker JSON response at line %s column %s: %s",
+            exc.lineno,
+            exc.colno,
+            exc.msg,
+        )
+        raise SageMakerResponseError(
+            "SageMaker response is not valid JSON; expected a JSON array of "
+            "objects each with a string 'generated_text' field. "
+            f"JSON parse error at line {exc.lineno}, column {exc.colno}: {exc.msg}. "
+            f"Response preview: {response[:_RESPONSE_PREVIEW_LIMIT]!r}"
+        ) from exc
+
+    if not isinstance(payload, list):
+        raise SageMakerResponseError(
+            "SageMaker response must be a JSON array of generation results, "
+            f"but the top-level value is of type {type(payload).__name__}. "
+            f"Response preview: {response[:_RESPONSE_PREVIEW_LIMIT]!r}"
+        )
+
+    if not payload:
+        raise SageMakerResponseError(
+            "SageMaker response array is empty; expected at least one result "
+            "object with a 'generated_text' field."
+        )
+
+    first_result = payload[0]
+    if not isinstance(first_result, dict):
+        raise SageMakerResponseError(
+            "SageMaker response[0] must be a JSON object containing a "
+            f"'generated_text' field, but got {type(first_result).__name__}."
+        )
+
+    if "generated_text" not in first_result:
+        present_keys = (
+            ", ".join(sorted(str(key) for key in first_result)) or "<no fields>"
+        )
+        raise SageMakerResponseError(
+            "SageMaker response[0] is missing the required 'generated_text' "
+            f"field; present fields: {present_keys}."
+        )
+
+    generated_text = first_result["generated_text"]
+    if not isinstance(generated_text, str):
+        raise SageMakerResponseError(
+            "SageMaker response[0]['generated_text'] must be a JSON string, "
+            f"but got {type(generated_text).__name__}."
+        )
+
+    if prompt and generated_text.startswith(prompt):
+        # The endpoint echoed the prompt (typically prompt + completion).
+        return generated_text[len(prompt) :]
+
+    # The endpoint returned only the completion, or it did not echo the exact
+    # prompt prefix; the entire field is the model output.
+    return generated_text
 
 
 class LineIterator:
@@ -142,9 +263,16 @@ class SagemakerLLM(CustomLLM):
     )
     verbose: bool = Field(description="Whether to print verbose output.")
 
-    _boto_client: Any = boto3.client(
-        "sagemaker-runtime",
-    )  # TODO make it an optional field
+    # Lazily created on first synchronous call so that importing and
+    # instantiating the adapter does not require an AWS region/credentials and
+    # so tests can replace the client with a mock.
+    _boto_client: Any = PrivateAttr(default=None)
+
+    def _get_boto_client(self) -> Any:
+        """Return the cached synchronous SageMaker Runtime client."""
+        if self._boto_client is None:
+            self._boto_client = boto3.client("sagemaker-runtime")
+        return self._boto_client
 
     def __init__(
         self,
@@ -210,19 +338,16 @@ class SagemakerLLM(CustomLLM):
             "parameters": self.inference_params,
         }
 
-        resp = self._boto_client.invoke_endpoint(
+        resp = self._get_boto_client().invoke_endpoint(
             EndpointName=self.endpoint_name,
             Body=json.dumps(request_params),
             ContentType="application/json",
         )
 
-        response_body = resp["Body"]
-        response_str = response_body.read().decode("utf-8")
-        response_dict = json.loads(response_str)
+        response_raw = resp["Body"].read()
+        text = parse_sagemaker_response(response_raw, prompt)
 
-        return CompletionResponse(
-            text=response_dict[0]["generated_text"][len(prompt) :], raw=resp
-        )
+        return CompletionResponse(text=text, raw=resp)
 
     @property
     def metadata(self) -> LLMMetadata:
@@ -312,8 +437,7 @@ class SagemakerLLM(CustomLLM):
     ) -> CompletionResponse:
         self.generate_kwargs.update({"stream": False})
 
-        is_formatted = kwargs.pop("formatted", False)
-        if not is_formatted:
+        if not formatted:
             prompt = self.completion_to_prompt(prompt)
 
         request_params = {
@@ -330,14 +454,10 @@ class SagemakerLLM(CustomLLM):
                 ContentType="application/json",
             )
 
-            response_body = resp["Body"]
-            response_str_raw = await response_body.read()
-            response_str = response_str_raw.decode("utf-8")
-            response_dict = eval(response_str)
+            response_raw = await resp["Body"].read()
+            text = parse_sagemaker_response(response_raw, prompt)
 
-            return CompletionResponse(
-                text=response_dict[0]["generated_text"][len(prompt) :], raw=resp
-            )
+        return CompletionResponse(text=text, raw=resp)
 
     @retry(is_async=True, tries=_MAX_RETRIES, jitter=_JITTER, logger=logger)
     @llm_completion_callback()
