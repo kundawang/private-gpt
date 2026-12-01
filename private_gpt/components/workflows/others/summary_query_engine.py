@@ -1,4 +1,11 @@
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import (
+    AsyncGenerator,
+    Awaitable,
+    Callable,
+    Generator,
+    Sequence,
+)
+from contextlib import closing
 from typing import Any
 
 from llama_index.core import QueryBundle
@@ -198,10 +205,20 @@ class SummaryQueryEngine(BaseQueryEngine):
 
             # Generate final response
             if response is None:
-                response = self.synthesize(
-                    query_bundle=query_bundle,
-                    nodes=source_nodes,
-                )
+                if source_nodes:
+                    response = self.synthesize(
+                        query_bundle=query_bundle,
+                        nodes=source_nodes,
+                    )
+                else:
+                    # Every per-node summary was empty: there is nothing left to
+                    # synthesize. Return a genuine empty response instead of
+                    # letting the synthesizer substitute its "Empty Response"
+                    # placeholder, so callers can apply fallback/raise.
+                    response = Response(
+                        response="",
+                        source_nodes=source_nodes,
+                    )
 
             if response is None:
                 raise ValueError(
@@ -245,10 +262,18 @@ class SummaryQueryEngine(BaseQueryEngine):
 
             # Generate final response
             if response is None:
-                response = await self.asynthesize(
-                    query_bundle=query_bundle,
-                    nodes=source_nodes,
-                )
+                if source_nodes:
+                    response = await self.asynthesize(
+                        query_bundle=query_bundle,
+                        nodes=source_nodes,
+                    )
+                else:
+                    # All per-node summaries were empty; report a true empty
+                    # response rather than the synthesizer's placeholder.
+                    response = Response(
+                        response="",
+                        source_nodes=source_nodes,
+                    )
 
             if response is None:
                 raise ValueError(
@@ -257,6 +282,154 @@ class SummaryQueryEngine(BaseQueryEngine):
 
             query_event.on_end(payload={EventPayload.RESPONSE: response})
             return response
+
+    async def astream_query(
+        self, query_bundle: QueryBundle
+    ) -> AsyncGenerator[str, None]:
+        """Run the summary pipeline and yield the final summary as text chunks.
+
+        Retrieval and the per-node partial summaries run to completion exactly
+        like :meth:`_aquery`; only the final tree-summary synthesis is streamed,
+        so the ordered chunks concatenate to the same final summary that
+        ``aquery`` returns in non-streaming mode.
+
+        Termination semantics:
+
+        * Model deltas are yielded in generation order; an empty model
+          response simply ends the iteration with no chunks.
+        * An error raised by the upstream model propagates to the consumer.
+        * Closing/cancelling the returned generator closes the underlying
+          response and LLM streams, releasing upstream resources.
+        """
+        with self.callback_manager.event(
+            CBEventType.QUERY, payload={EventPayload.QUERY_STR: query_bundle.query_str}
+        ) as query_event:
+            nodes_gen = await self._retriever.aretriever(query_bundle)
+            partial_summary_nodes: list[BaseNode] = []
+
+            async for node in map_elements_in_parallel(
+                nodes_gen,
+                lambda n: self.agenerate_summary_nodes(query_bundle, n),
+                num_workers=self._num_workers,
+            ):
+                if node:
+                    partial_summary_nodes.append(node)
+
+            source_nodes = [
+                NodeWithScore(node=node, score=1.0) for node in partial_summary_nodes
+            ]
+
+            # Check stop condition (same short-circuit as _aquery).
+            if self._async_stop_condition_fn:
+                full_content = "\n".join(
+                    node.get_content() for node in partial_summary_nodes
+                )
+                result = await self._async_stop_condition_fn(full_content)
+                if result:
+                    query_event.on_end(
+                        payload={
+                            EventPayload.RESPONSE: Response(
+                                response=full_content,
+                                source_nodes=source_nodes,
+                            )
+                        }
+                    )
+                    if full_content:
+                        yield full_content
+                    return
+
+            if not source_nodes:
+                # All per-node summaries were empty: terminate the stream with
+                # no chunks (clean EOF) instead of emitting the synthesizer's
+                # "Empty Response" placeholder.
+                query_event.on_end(
+                    payload={
+                        EventPayload.RESPONSE: Response(
+                            response="",
+                            source_nodes=source_nodes,
+                        )
+                    }
+                )
+                return
+
+            response = await self.asynthesize(
+                query_bundle=query_bundle,
+                nodes=source_nodes,
+            )
+
+            text_stream = self._aiter_response_chunks(response)
+            try:
+                async for chunk in text_stream:
+                    yield chunk
+            finally:
+                # Propagate close/cancellation down to the upstream LLM stream.
+                await text_stream.aclose()
+
+            query_event.on_end(payload={EventPayload.RESPONSE: response})
+
+    # Short alias for callers that think of the query-engine stream as ``astream``.
+    astream = astream_query
+
+    def stream_query(self, query_bundle: QueryBundle) -> Generator[str, None, None]:
+        """Synchronous counterpart of :meth:`astream_query`.
+
+        Mirrors :meth:`_query` but yields the final summary deltas instead of
+        buffering the whole response. The underlying generator is always closed
+        when iteration finishes, fails, or is abandoned.
+        """
+        with self.callback_manager.event(
+            CBEventType.QUERY, payload={EventPayload.QUERY_STR: query_bundle.query_str}
+        ) as query_event:
+            partial_summary_nodes: list[BaseNode] = []
+            for node in self._retriever.retrieve(query_bundle):
+                partial_summary = self.generate_summary_nodes(query_bundle, node)
+                if partial_summary:
+                    partial_summary_nodes.append(partial_summary)
+
+            source_nodes = [
+                NodeWithScore(node=node, score=1.0) for node in partial_summary_nodes
+            ]
+
+            if self._stop_condition_fn:
+                full_content = "\n".join(
+                    node.get_content() for node in partial_summary_nodes
+                )
+                if self._stop_condition_fn(full_content):
+                    query_event.on_end(
+                        payload={
+                            EventPayload.RESPONSE: Response(
+                                response=full_content,
+                                source_nodes=source_nodes,
+                            )
+                        }
+                    )
+                    if full_content:
+                        yield full_content
+                    return
+
+            if not source_nodes:
+                query_event.on_end(
+                    payload={
+                        EventPayload.RESPONSE: Response(
+                            response="",
+                            source_nodes=source_nodes,
+                        )
+                    }
+                )
+                return
+
+            response = self.synthesize(
+                query_bundle=query_bundle,
+                nodes=source_nodes,
+            )
+
+            text_stream = self._iter_response_chunks(response)
+            try:
+                yield from text_stream
+            finally:
+                text_stream.close()
+
+            query_event.on_end(payload={EventPayload.RESPONSE: response})
 
     def generate_summary_nodes(
         self, query_bundle: QueryBundle, node: NodeWithScore
@@ -339,5 +512,59 @@ class SummaryQueryEngine(BaseQueryEngine):
             async for text in response.response_gen:
                 result += text
             return result
+        else:
+            raise TypeError(f"The result is not of a supported type: {type(response)}")
+
+    @staticmethod
+    async def _aiter_response_chunks(
+        response: RESPONSE_TYPE,
+    ) -> AsyncGenerator[str, None]:
+        """Yield the textual chunks of any supported response type.
+
+        Streaming responses are iterated through their public async generator
+        and explicitly closed on exit so the upstream LLM stream is released
+        when the consumer cancels or an error occurs.
+        """
+        if isinstance(response, AsyncStreamingResponse):
+            stream = response.async_response_gen()
+            try:
+                async for chunk in stream:
+                    yield chunk
+            finally:
+                await stream.aclose()
+        elif isinstance(response, Response):
+            if response.response:
+                yield response.response
+        elif isinstance(response, PydanticResponse):
+            if response.response is not None:
+                yield response.response.model_dump_json()
+        elif isinstance(response, StreamingResponse):
+            with closing(response.response_gen) as stream:
+                for chunk in stream:
+                    yield chunk
+        else:
+            raise TypeError(f"The result is not of a supported type: {type(response)}")
+
+    @staticmethod
+    def _iter_response_chunks(
+        response: RESPONSE_TYPE,
+    ) -> Generator[str, None, None]:
+        """Synchronous version of :meth:`_aiter_response_chunks`."""
+        if isinstance(response, StreamingResponse):
+            with closing(response.response_gen) as stream:
+                yield from stream
+        elif isinstance(response, Response):
+            if response.response:
+                yield response.response
+        elif isinstance(response, PydanticResponse):
+            if response.response is not None:
+                yield response.response.model_dump_json()
+        elif isinstance(response, AsyncStreamingResponse):
+            # The sync query path never produces an async stream, but keep the
+            # conversion explicit instead of silently dropping chunks.
+            raise TypeError(
+                "Cannot iterate an AsyncStreamingResponse synchronously; "
+                "use astream_query/aiter_response_chunks instead."
+            )
         else:
             raise TypeError(f"The result is not of a supported type: {type(response)}")

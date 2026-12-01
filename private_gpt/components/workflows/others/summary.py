@@ -1,11 +1,18 @@
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import (
+    AsyncGenerator,
+    Awaitable,
+    Callable,
+    Iterator,
+)
+from contextlib import closing
 from typing import TYPE_CHECKING, Any
 
-from llama_index.core import BasePromptTemplate, ChatPromptTemplate
+from llama_index.core import BasePromptTemplate, ChatPromptTemplate, QueryBundle
 from llama_index.core.base.llms.types import ChatMessage, MessageRole
 from llama_index.core.base.response.schema import (
+    AsyncStreamingResponse,
     PydanticResponse,
     Response,
     StreamingResponse,
@@ -42,6 +49,29 @@ logger.setLevel(logging.INFO)
 # A summary is a few thousand tokens at most (the prompt asks for 0.75 x this in
 # words). Also reserves this much output when packing text chunks.
 SUMMARY_MAX_OUTPUT_TOKENS = 4096
+
+
+async def _drain_async_stream(response: AsyncStreamingResponse) -> str:
+    """Consume an :class:`AsyncStreamingResponse` into the full summary text.
+
+    The token generator is always closed when draining finishes, fails, or is
+    cancelled, which cascades ``aclose()`` down to the upstream LLM stream and
+    releases its resources.
+    """
+    parts: list[str] = []
+    stream = response.async_response_gen()
+    try:
+        async for chunk in stream:
+            parts.append(chunk)
+    finally:
+        await stream.aclose()
+    return "".join(parts)
+
+
+def _drain_sync_stream(response: StreamingResponse) -> str:
+    """Consume a :class:`StreamingResponse` into the full summary text."""
+    with closing(response.response_gen) as stream:
+        return "".join(stream)
 
 
 class SummarizeInputEvent(StartEvent):
@@ -108,9 +138,16 @@ class SummarizeWorkflow(Workflow):
         additional_instructions: list[str] | None = None,
         output_cls: type[BaseModel] | None = None,
         empty_response_fallback: str | None = None,
+        stream: bool = False,
         **kwargs: Any,
     ) -> list[TextBlock]:
-        """Run the summarization workflow and return formatted content blocks."""
+        """Run the summarization workflow and return formatted content blocks.
+
+        ``stream`` only selects the streaming LLM call internally; the workflow
+        drains it and still returns the complete summary blocks. For
+        incremental consumption of the chunks use :meth:`run_summary_stream`.
+        Structured ``output_cls`` always uses the non-streaming pipeline.
+        """
         handler: WorkflowHandler | None = None
         try:
             handler = self.run(
@@ -121,6 +158,7 @@ class SummarizeWorkflow(Workflow):
                     additional_instructions=additional_instructions,
                     output_cls=output_cls,
                     empty_response_fallback=empty_response_fallback,
+                    stream=stream and output_cls is None,
                 )
             )
             result: SummarizeResultEvent = await handler
@@ -146,6 +184,78 @@ class SummarizeWorkflow(Workflow):
             if handler:
                 await handler.cancel_run()
             raise e
+
+    async def run_summary_stream(
+        self,
+        model_id: str | None = None,
+        prompt: str | None = None,
+        instructions: str | None = None,
+        additional_instructions: list[str] | None = None,
+        output_cls: type[BaseModel] | None = None,
+        empty_response_fallback: str | None = None,
+        **kwargs: Any,
+    ) -> AsyncGenerator[str, None]:
+        """Stream the summary as an ordered sequence of incremental text chunks.
+
+        The yielded chunks are the model deltas in generation order; their
+        concatenation is the same final summary that the non-streaming
+        :meth:`run_summary` returns (before markdown sanitization).
+
+        Termination semantics:
+
+        * A model that returns no content ends the iteration immediately with
+          no chunks (a clean empty stream).
+        * A failure raised mid-generation propagates to the consumer after the
+          chunks produced before the failure have been delivered.
+        * When the consumer cancels the iteration or closes the generator, the
+          upstream LLM stream is closed and its resources are released.
+
+        Structured ``output_cls`` requests keep the non-streaming structured
+        pipeline and yield the serialized object as a single chunk.
+        """
+        if output_cls is not None:
+            blocks = await self.run_summary(
+                model_id=model_id,
+                prompt=prompt,
+                instructions=instructions,
+                additional_instructions=additional_instructions,
+                output_cls=output_cls,
+                empty_response_fallback=empty_response_fallback,
+            )
+            for block in blocks:
+                yield block.text
+            return
+
+        event = SummarizeInputEvent(
+            model_id=model_id,
+            prompt=prompt,
+            instructions=instructions,
+            additional_instructions=additional_instructions,
+            stream=True,
+            empty_response_fallback=empty_response_fallback,
+        )
+        query_engine, query_template = await self._build_query_engine(event)
+        query_str = query_template.format()
+
+        stream = query_engine.astream_query(QueryBundle(query_str=query_str))
+        collected: list[str] = []
+        try:
+            async for chunk in stream:
+                collected.append(chunk)
+                yield chunk
+            # Empty model output gets the same fallback as the non-streaming
+            # path, delivered as a single terminal chunk.
+            if not "".join(collected) and empty_response_fallback:
+                yield empty_response_fallback
+        finally:
+            # Consumer cancellation/early close propagates to the engine and
+            # then to the recorded/upstream LLM generator.
+            await stream.aclose()
+
+    # Aliases following the codebase's ``stream_<noun>`` / ``astream_<verb>``
+    # naming conventions.
+    stream_summary = run_summary_stream
+    astream_summary = run_summary_stream
 
     async def _generate_prompt_template(
         self,
@@ -178,8 +288,14 @@ class SummarizeWorkflow(Workflow):
             message_templates=list(messages_gen()),
         )
 
-    @step
-    async def execute_summarize(self, ev: SummarizeInputEvent) -> SummarizeResultEvent:
+    async def _build_query_engine(
+        self, ev: SummarizeInputEvent
+    ) -> tuple[SummaryQueryEngine, BasePromptTemplate]:
+        """Build the query engine and the user-query template for an event.
+
+        Shared by the workflow step (which returns a complete result event)
+        and :meth:`run_summary_stream` (which consumes the token stream).
+        """
         # Configure token limits
         # Output budget of every summary call. It must reach the LLM call: without
         # max_tokens the Triton LLM generates up to "context window - prompt"
@@ -191,10 +307,14 @@ class SummarizeWorkflow(Workflow):
         llm = self.llm_component.get_llm(ev.model_id)
         tokenizer = self.llm_component.get_tokenizer(ev.model_id)
 
+        # Structured output stays on the non-streaming predictor path even when
+        # the caller asked for a stream; only free-text summaries stream.
+        streaming = ev.stream and ev.output_cls is None
+
         # Create query engine with the provided retriever
         query_engine = SummaryQueryEngine.from_args(
             retriever=self.retriever,
-            streaming=ev.stream,
+            streaming=streaming,
             # Configure LLM and tokenizer
             llm=llm,
             tokenizer=tokenizer,
@@ -213,14 +333,64 @@ class SummarizeWorkflow(Workflow):
         )
 
         # Build prompt template
-        template = self.prompt_builder_service.create_summary_prompt(
+        query_template = self.prompt_builder_service.create_summary_prompt(
             user_query=ev.instructions,
             additional_instructions="\n".join(ev.additional_instructions or []),
             max_words=int(max_tokens * 0.75),
         )
+        return query_engine, query_template
 
-        logger.debug(f"Executing summarization with max_tokens: {max_tokens}")
-        task = asyncio.create_task(query_engine.aquery(template.format()))
+    async def _result_event_from_response(
+        self,
+        ev: SummarizeInputEvent,
+        response: Response
+        | StreamingResponse
+        | AsyncStreamingResponse
+        | PydanticResponse
+        | Any,
+    ) -> SummarizeResultEvent:
+        """Convert any engine response into the workflow's terminal event.
+
+        Streaming responses are drained to their full text here so the workflow
+        result is identical to the non-streaming path; callers that need
+        incremental chunks use :meth:`run_summary_stream`.
+        """
+        if ev.output_cls and isinstance(response, PydanticResponse):
+            if not response.response:
+                raise ValueError("No response was generated")
+
+            return SummarizeResultEvent(
+                output_obj=response.response,
+            )
+
+        summary: str = ""
+        if isinstance(response, Response):
+            summary = response.response or ev.empty_response_fallback or ""
+        elif isinstance(response, AsyncStreamingResponse):
+            summary = (
+                await _drain_async_stream(response) or ev.empty_response_fallback or ""
+            )
+        elif isinstance(response, StreamingResponse):
+            summary = _drain_sync_stream(response) or ev.empty_response_fallback or ""
+        else:
+            raise TypeError(f"Unsupported response type: {type(response)}")
+
+        if not summary:
+            raise ValueError("No summary was generated")
+
+        sanitized = MarkdownHelper.sanitize_markdown(summary)
+        return SummarizeResultEvent(summary=sanitized or summary)
+
+    @step
+    async def execute_summarize(self, ev: SummarizeInputEvent) -> SummarizeResultEvent:
+        query_engine, query_template = await self._build_query_engine(ev)
+
+        query_str = query_template.format()
+
+        logger.debug(
+            f"Executing summarization with max_tokens: {SUMMARY_MAX_OUTPUT_TOKENS}"
+        )
+        task = asyncio.create_task(query_engine.aquery(query_str))
         try:
             response = await task
         except asyncio.CancelledError:
@@ -230,25 +400,4 @@ class SummarizeWorkflow(Workflow):
 
         logger.debug("Summarization completed successfully")
 
-        if ev.output_cls and isinstance(response, PydanticResponse):
-            if not response.response:
-                raise ValueError("No response was generated")
-
-            return SummarizeResultEvent(
-                output_obj=response.response,
-            )
-
-        if isinstance(response, Response):
-            summary = response.response or ev.empty_response_fallback or ""
-            if not summary:
-                raise ValueError("No summary was generated")
-
-            sanitized = MarkdownHelper.sanitize_markdown(summary)
-            return SummarizeResultEvent(summary=sanitized or summary)
-
-        elif isinstance(response, StreamingResponse):
-            raise NotImplementedError(
-                "Streaming responses are not yet implemented for summarization"
-            )
-
-        raise TypeError(f"Unsupported response type: {type(response)}")
+        return await self._result_event_from_response(ev, response)
