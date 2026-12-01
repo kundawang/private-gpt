@@ -4,7 +4,10 @@ from llama_index.core.schema import MetadataMode
 from pydantic import Field
 
 from private_gpt.components.ingest.metadata_helper import MetadataFlags
-from private_gpt.components.readers.nodes.image_node import IMAGE_PLACEHOLDER
+from private_gpt.components.readers.nodes.image_node import (
+    IMAGE_PLACEHOLDER,
+    sanitize_embedding_text,
+)
 from private_gpt.components.readers.nodes.tree_node import TreeMetadataMode, TreeNode
 
 DEFAULT_TEXT_NODE_TMPL = "{metadata_str}{separator}{content}"
@@ -56,8 +59,11 @@ class TextNode(TreeNode):
 
         text = self.text_separator.join(filter(None, [content, child_content]))
         if metadata_mode == TreeMetadataMode.EMBED:
-            # Remove any image placeholder in EMBED mode
+            # Remove any image placeholder in EMBED mode, and anything an
+            # image left behind that must not reach the vector text (a data
+            # URI, base64, an internal storage path).
             text = text.replace(IMAGE_PLACEHOLDER, "")
+            text = sanitize_embedding_text(text)
 
         metadata_str = self.get_metadata_str(mode=metadata_mode).strip()
         return self.text_template.format(

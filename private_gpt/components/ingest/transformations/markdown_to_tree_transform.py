@@ -364,18 +364,12 @@ class MarkdownTreeNodeParser(TransformComponent):
             node = self._process_blockquote(element)
             self._add_node_to_hierarchy(node)
         elif element.name == "img":
-            alt_text: str = str(element.get("alt", ""))
-            src: str = str(element.get("src", ""))
-            node = ImageNode(
-                alt_text=alt_text,
-                image=src,
-                extra_info={"type": "image", "alt_text": alt_text, "src": src},
-                excluded_llm_metadata_keys=["type", "alt_text", "src"],
-                excluded_embed_metadata_keys=["type", "alt_text", "src"],
-                content_type="text/markdown",
-            )
-            self._add_node_to_hierarchy(node)
+            self._add_node_to_hierarchy(self._image_node_from_tag(element))
         elif element.name == "p":
+            image = self._image_only_paragraph(element)
+            if image is not None:
+                self._add_node_to_hierarchy(image)
+                return
             text = self._convert_tag_to_markdown(element)
             if text:
                 node = TextNode(
@@ -386,6 +380,44 @@ class MarkdownTreeNodeParser(TransformComponent):
         else:
             for child in element.contents:
                 self._process_element(child)  # type: ignore
+
+    def _image_node_from_tag(self, element: Tag) -> ImageNode:
+        """Build the node of an `<img>`: its alt text is its description."""
+        alt_text: str = str(element.get("alt", ""))
+        src: str = str(element.get("src", ""))
+        return ImageNode(
+            alt_text=alt_text,
+            image=src,
+            # Readers (Docling among them) write what they know about the
+            # image into the alt text; it is the only text such a page has.
+            description=alt_text or None,
+            extra_info={"type": "image", "alt_text": alt_text, "src": src},
+            excluded_llm_metadata_keys=["type", "alt_text", "src"],
+            excluded_embed_metadata_keys=["type", "alt_text", "src"],
+            content_type="text/markdown",
+        )
+
+    def _image_only_paragraph(self, element: Tag) -> ImageNode | None:
+        """Return the image node of a paragraph that holds only one image.
+
+        Markdown readers wrap an image in `<p>` (`![alt](src)` becomes
+        `<p><img ...></p>`), so the `img` branch alone never sees the images of
+        a page that contains nothing else, which is exactly the image-only
+        page. A paragraph mixing text and images stays one text node: the
+        images are inline content there, not the page.
+        """
+        images = element.find_all("img")
+        if len(images) != 1:
+            return None
+        if element.get_text(strip=True):
+            return None
+        if any(
+            child is not images[0] and child.name != "br"
+            for child in element.find_all(True)
+        ):
+            # Something else (a wrapper, a caption) is in the paragraph.
+            return None
+        return self._image_node_from_tag(images[0])
 
     def _process_html(self, html: str) -> None:
         """Process HTML and build node hierarchy."""
